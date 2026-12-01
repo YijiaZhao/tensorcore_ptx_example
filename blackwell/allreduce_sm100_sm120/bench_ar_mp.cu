@@ -217,9 +217,8 @@ __device__ __forceinline__ float ue4m3_to_float(uint8_t code){ __nv_fp8_e4m3 f; 
 __device__ __forceinline__ void decode8_e2m1(uint32_t uq, float d[8]){
 // Both hardware cvt.rn.f16x2.e2m1x2 and PRMT register-LUT work on sm_100 and
 // sm_120. This compile-time choice is for measured end-to-end performance, not ISA
-// support: on B200 (sm_100), hardware cvt vs PRMT was nearly tied (3862 -> 3846 us
-// one-shot; 2671 -> 2672 us two-shot). On RTX 6000D (sm_120), hardware cvt was
-// 37% slower one-shot and 13% slower two-shot than PRMT (README §4.7). Thus sm_100/
+// support: on B200 (sm_100) the two are tied, on RTX 6000D (sm_120) PRMT is faster
+// end to end (README §2.3). Thus sm_100/
 // sm_103 use cvt and sm_120 uses PRMT by default; switch this #if and rebuild to
 // test the other path on either architecture. There is no runtime dispatch.
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__>=1000) && (__CUDA_ARCH__<1200)

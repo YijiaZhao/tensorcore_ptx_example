@@ -9,12 +9,15 @@
 //   (2 B/elt) — 3.56x fewer bytes on the wire.
 //
 // ALGORITHM (identical to TRT-LLM customAllReduceKernels.cu, only the payload differs)
-//   two-shot (launch_fused_rank, recommended):
+//   two-shot (launch_fused_rank, recommended on NVLink):
 //     1. quantize my copy of every rank's shard, PUSH it into that rank's comm buffer
 //     2. block_barrier                       (all pushes landed everywhere)
 //     3. reduce my own shard locally over the RANKS columns, requantize once
 //     4. block_barrier                       (every reduced shard is ready)
 //     5. PULL every rank's reduced shard, dequantize to BF16 output
+//   two-shot on PCIe hosts with one root port per GPU pair (launch_rootport_rank):
+//     the same two phases, both as PUSH, issued in rounds over root-port groups so no
+//     GPU writes toward two root ports at once (see the kernel comment)
 //   one-shot (launch_oneshot_fused_rank):
 //     1. quantize my whole tensor once, PUSH it into every rank's comm buffer
 //     2. block_barrier
@@ -147,9 +150,8 @@ __device__ __forceinline__ float ue4m3_to_float(uint8_t code) {
 // decode8_e2m1: 8 E2M1 nibbles -> 8 floats.
 // Both hardware cvt.rn.f16x2.e2m1x2 and the PRMT register-LUT below work on
 // sm_100 and sm_120; this #if selects by measured end-to-end all-reduce performance,
-// not instruction availability. On B200 (sm_100) hardware cvt vs PRMT was nearly
-// tied (3862 -> 3846 us one-shot; 2671 -> 2672 us two-shot). On RTX 6000D (sm_120),
-// hardware cvt made one-shot 37% and two-shot 13% slower than PRMT. See README §4.7.
+// not instruction availability: on B200 (sm_100) the two are tied, on RTX 6000D
+// (sm_120) PRMT is faster.
 // To compare the alternative on either architecture, change this compile-time branch
 // and rebuild for that device; there is no runtime dispatch.
 __device__ __forceinline__ void decode8_e2m1(uint32_t nibbles, float out[8]) {
@@ -619,12 +621,133 @@ __global__ void oneshot_fused_kernel(
 }
 
 // -----------------------------------------------------------------------------
+// Root-port-scheduled two-shot kernel (PCIe hosts without a GPU switch fabric)
+// -----------------------------------------------------------------------------
+// Topology assumed: ranks r and r^1 sit behind one CPU root port (one PCIe switch per pair).
+// On such hosts a GPU whose writes leave its root port toward >=2 other root ports at once
+// collapses to ~1 GB/s, and remote loads are slower still. This kernel therefore
+//   * PUSHES in both phases (reduce-scatter slices, then the reduced shard); no remote loads;
+//   * walks the RANKS/2 root-port groups in rounds: in round k, group g writes only to group (g+k) % NG;
+//   * between rounds, every block of me and of my root-port partner exchange a flag, so the two GPUs
+//     behind one root port never target two root ports at once;
+//   * round 0 (my partner, traffic stays inside our PCIe switch) runs together with round 1, which
+//     saves one handshake per phase.
+// Comm buffer per rank: [parity 2][2*RANKS columns][slot]; column c = RS slice from rank c,
+// column RANKS+c = reduced shard of rank c. Partner-sync words per rank: rootport_sync_words().
+static constexpr int ROOTPORT_PAIR       = 2;    // GPUs per root port
+static constexpr int ROOTPORT_MAX_BLOCKS = 64;   // grid cap; partner-sync words scale with it
+
+__host__ __device__ inline size_t rootport_comm_bytes(size_t shard, int world) { return size_t(4) * world * fused_slot_bytes(shard); }
+__host__ __device__ constexpr size_t rootport_sync_words() { return size_t(ROOTPORT_PAIR) * ROOTPORT_MAX_BLOCKS; }
+
+__device__ __forceinline__ Column rootport_column(uint8_t* buf, uint32_t flag, int ranks, int col, size_t slot_bytes, size_t packed_bytes) {
+    Column c;
+    c.base         = buf + (size_t((flag & 1) ? 2 * ranks : 0) + col) * slot_bytes;
+    c.packed_bytes = packed_bytes;
+    return c;
+}
+
+// Round handshake with the root-port partner. Word [w][b] of my sync array = latest round that block b
+// of pair member w (0 or 1) finished; seq grows monotonically across calls.
+__device__ __forceinline__ void partner_sync(uint32_t** sync, int local_rank, int grid, uint32_t seq, int tidx, int bidx) {
+    __syncthreads();
+    if (tidx == 0) {
+        __threadfence_system();
+        const uint32_t off = uint32_t(local_rank & 1) * ROOTPORT_MAX_BLOCKS + bidx;
+        st_flag_release(seq, sync[local_rank] + off);
+        st_flag_release(seq, sync[local_rank ^ 1] + off);
+    }
+    if (tidx < ROOTPORT_PAIR * grid) {
+        uint32_t* w = sync[local_rank] + (tidx / grid) * ROOTPORT_MAX_BLOCKS + (tidx % grid);
+        while (int(ld_flag_acquire(w) - seq) < 0) {}
+    }
+    __syncthreads();
+}
+
+template <int RANKS>
+__global__ void twoshot_rootport_kernel(
+    const __nv_bfloat16* __restrict__ local_input, __nv_bfloat16* __restrict__ local_output,
+    uint8_t** comm_bufs, uint32_t** barrier_in, uint32_t** barrier_out, uint32_t** partner_sync_words,
+    int local_rank, size_t elts_per_rank, size_t slot_bytes, size_t elts_per_block,
+    float SF, float SFr, uint32_t flag)
+{
+    static_assert(RANKS % ROOTPORT_PAIR == 0, "ranks come in root-port pairs");
+    constexpr int NG = RANKS / ROOTPORT_PAIR;
+    const int    bidx         = blockIdx.x;
+    const int    tidx         = threadIdx.x;
+    const int    grid         = gridDim.x;
+    const size_t packed_bytes = elts_per_rank / 2;
+    const int    group        = local_rank / ROOTPORT_PAIR;
+    uint8_t*     my_comm      = comm_bufs[local_rank];
+    uint32_t     seq          = flag * 8u;
+
+    const size_t chunk_start = size_t(bidx) * elts_per_block + size_t(tidx) * CHUNK_ELTS;
+    const size_t chunk_end   = min(size_t(bidx) * elts_per_block + elts_per_block, elts_per_rank);
+    const size_t stride      = size_t(blockDim.x) * CHUNK_ELTS;
+
+    // ---- phase 1: reduce-scatter PUSH, round k -> both GPUs of group (group+k) % NG
+    for (int k = 0; k < NG; k++) {
+        const int tg = (group + k) % NG;
+        for (size_t lo = chunk_start; lo < chunk_end; lo += stride) {
+#pragma unroll
+            for (int j = 0; j < ROOTPORT_PAIR; j++) {
+                const int t = tg * ROOTPORT_PAIR + ((local_rank + j) & (ROOTPORT_PAIR - 1));
+                float v[32];
+                load_bf16x32(local_input + size_t(t) * elts_per_rank + lo, v);
+                rootport_column(comm_bufs[t], flag, RANKS, local_rank, slot_bytes, packed_bytes).store(lo, quantize_chunk32(v, SF));
+            }
+        }
+        if (k >= 1 && k + 1 < NG) partner_sync(partner_sync_words, local_rank, grid, ++seq, tidx, bidx);
+    }
+
+    block_barrier(barrier_in, flag, local_rank, RANKS, tidx, bidx);
+
+    // ---- phase 2: reduce my shard over the RANKS columns of MY buffer -> column RANKS+local_rank
+    const float invSF = recip_ftz(SF);
+    for (size_t lo = chunk_start; lo < chunk_end; lo += stride) {
+        float acc[32];
+        zero32(acc);
+#pragma unroll
+        for (int r = 0; r < RANKS; r++)
+            dequantize_accumulate(rootport_column(my_comm, flag, RANKS, (local_rank + r) % RANKS, slot_bytes, packed_bytes).load(lo), invSF, acc);
+        rootport_column(my_comm, flag, RANKS, RANKS + local_rank, slot_bytes, packed_bytes).store(lo, quantize_chunk32(acc, SFr));
+    }
+
+    // ---- phase 3: all-gather PUSH of my reduced shard, same rounds (round 0 = partner only)
+    for (int k = 0; k < NG; k++) {
+        const int tg = (group + k) % NG;
+        if (k >= 2) partner_sync(partner_sync_words, local_rank, grid, ++seq, tidx, bidx);
+        for (size_t lo = chunk_start; lo < chunk_end; lo += stride) {
+            const Chunk32 c = rootport_column(my_comm, flag, RANKS, RANKS + local_rank, slot_bytes, packed_bytes).load(lo);
+#pragma unroll
+            for (int j = 0; j < ROOTPORT_PAIR; j++) {
+                const int t = tg * ROOTPORT_PAIR + j;
+                if (t != local_rank) rootport_column(comm_bufs[t], flag, RANKS, RANKS + local_rank, slot_bytes, packed_bytes).store(lo, c);
+            }
+        }
+    }
+
+    block_barrier(barrier_out, flag, local_rank, RANKS, tidx, bidx);
+
+    // ---- phase 4: dequantize every rank's reduced shard from MY buffer (local reads) -> BF16 output
+    const float invSFr = recip_ftz(SFr);
+    for (size_t lo = chunk_start; lo < chunk_end; lo += stride) {
+#pragma unroll
+        for (int r = 0; r < RANKS; r++) {
+            float v[32];
+            zero32(v);
+            dequantize_accumulate(rootport_column(my_comm, flag, RANKS, RANKS + r, slot_bytes, packed_bytes).load(lo), invSFr, v);
+            store_bf16x32(local_output + size_t(r) * elts_per_rank + lo, v);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
 // Host launchers
 // -----------------------------------------------------------------------------
 
 // Default grid for NVLink (B200 sweep): one chunk per block up to 256 blocks, then 4 chunks
-// per thread up to MAX_BLOCKS; never fewer than 16 blocks. On PCIe pass grid = 4..8 explicitly
-// (measured 1.3-1.8x faster there: fewer concurrent writers, larger PCIe transactions).
+// per thread up to MAX_BLOCKS; never fewer than 16 blocks.
 inline int default_fused_grid(size_t elts, int TPB) {
     const size_t elts_per_pass = size_t(TPB) * CHUNK_ELTS;
     const size_t chunks        = (elts + elts_per_pass - 1) / elts_per_pass;
@@ -641,12 +764,13 @@ inline size_t elts_per_block_for(size_t elts, int grid, int TPB) {
     return ((elts + per_block - 1) / per_block) * elts_per_pass;
 }
 
-// Two-shot, one kernel (recommended).
+// Two-shot, one kernel (recommended on NVLink; on PCIe hosts with one root port per GPU pair
+// use launch_rootport_rank).
 //   peer_comm      : device array[RANKS] of every rank's comm buffer, fused_comm_bytes(numel/RANKS, RANKS) bytes each
 //   barrier_in/out : device arrays[RANKS] of every rank's barrier words, fused_barrier_words(RANKS) uint32 each
 //   SFScaleVal     : per-tensor scale, e.g. (E2M1_MAX * 448) / amax
 //   flag           : +1 per call, shared by all ranks
-//   grid           : 0 = NVLink default; PCIe: 4..8
+//   grid           : 0 = NVLink default
 template <int RANKS>
 inline void launch_fused_rank(
     const __nv_bfloat16* input, __nv_bfloat16* output,
@@ -663,10 +787,39 @@ inline void launch_fused_rank(
         input, output, peer_comm, barrier_in, barrier_out, rank, shard, slot, epb, SFScaleVal, SFr, flag);
 }
 
+// Default grid for the root-port kernel (RTX 6000D sweep): grows with sqrt(shard),
+// 1 block at 4K elements per shard, 16 from 1M up.
+inline int default_rootport_grid(size_t shard) {
+    int g = 1;
+    while (g * 2 <= 16 && size_t(g * 2) * size_t(g * 2) * 4096 <= shard) g *= 2;
+    return g;
+}
+
+// Two-shot, one kernel, scheduled by root port (PCIe hosts where ranks r and r^1 share a root port).
+//   peer_comm      : device array[RANKS], rootport_comm_bytes(numel/RANKS, RANKS) bytes each
+//   barrier_in/out : as launch_fused_rank
+//   peer_sync      : device array[RANKS] of every rank's partner-sync words, rootport_sync_words() uint32 each
+//   grid           : 0 = default_rootport_grid
+template <int RANKS>
+inline void launch_rootport_rank(
+    const __nv_bfloat16* input, __nv_bfloat16* output,
+    uint8_t** peer_comm, uint32_t** barrier_in, uint32_t** barrier_out, uint32_t** peer_sync,
+    int rank, size_t numel, float SFScaleVal, uint32_t flag,
+    cudaStream_t stream = 0, int TPB = 256, int grid = 0)
+{
+    const size_t shard = numel / RANKS;
+    const size_t slot  = fused_slot_bytes(shard);
+    const float  SFr   = SFScaleVal / float(RANKS);
+    if (grid <= 0) grid = default_rootport_grid(shard);
+    if (grid > ROOTPORT_MAX_BLOCKS) grid = ROOTPORT_MAX_BLOCKS;
+    const size_t epb = elts_per_block_for(shard, grid, TPB);
+    twoshot_rootport_kernel<RANKS><<<grid, TPB, 0, stream>>>(
+        input, output, peer_comm, barrier_in, barrier_out, peer_sync, rank, shard, slot, epb, SFScaleVal, SFr, flag);
+}
+
 // One-shot, one kernel.
 //   peer_comm : oneshot_comm_bytes(numel, RANKS) bytes per rank; barrier: fused_barrier_words(RANKS) uint32 per rank
-//   On NVLink one-shot and two-shot both sit on the latency floor below ~2M elements; on PCIe
-//   use grid = 1 and prefer two-shot unless the message is tiny.
+//   On NVLink one-shot and two-shot both sit on the latency floor below ~2M elements.
 template <int RANKS>
 inline void launch_oneshot_fused_rank(
     const __nv_bfloat16* input, __nv_bfloat16* output,
